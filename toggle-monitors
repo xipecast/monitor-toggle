@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+import subprocess
+import os
+import sys
+
+# Script to toggle between single primary monitor and multiple monitors.
+# Supports Pop!_OS COSMIC (Wayland) and X11 (via xrandr).
+
+def run_cmd(cmd):
+    try:
+        # We don't use shell=True here to avoid issues with escaping if possible,
+        # but for parsing we'll use it to keep it simple.
+        return subprocess.check_output(cmd, shell=True, text=True, stderr=subprocess.DEVNULL)
+    except Exception:
+        return ""
+
+def get_cosmic_monitors():
+    # Use --kdl for reliable parsing without ANSI colors
+    output = run_cmd("cosmic-randr list --kdl")
+    monitors = []
+    current = None
+    for line in output.splitlines():
+        line = line.strip()
+        if line.startswith('output "'):
+            # Example: output "DP-1" enabled=#true {
+            name = line.split('"')[1]
+            enabled = 'enabled=#true' in line
+            current = {'name': name, 'enabled': enabled, 'primary': False}
+            monitors.append(current)
+        elif current and 'xwayland_primary #true' in line:
+            current['primary'] = True
+    return monitors
+
+def get_x11_monitors():
+    output = run_cmd("xrandr --query")
+    monitors = []
+    for line in output.splitlines():
+        if " connected" in line:
+            parts = line.split()
+            name = parts[0]
+            primary = "primary" in line
+            # Enabled if it has a geometry like 1920x1080+0+0
+            enabled = any('x' in p and '+' in p for p in parts)
+            monitors.append({'name': name, 'enabled': enabled, 'primary': primary})
+    return monitors
+
+def main():
+    desktop = os.environ.get('XDG_CURRENT_DESKTOP', '').lower()
+    session = os.environ.get('XDG_SESSION_TYPE', '').lower()
+    
+    # Detect environment and tool
+    if 'cosmic' in desktop:
+        monitors = get_cosmic_monitors()
+        tool = "cosmic-randr"
+    elif session == 'x11':
+        monitors = get_x11_monitors()
+        tool = "xrandr"
+    else:
+        # Fallback to xrandr
+        monitors = get_x11_monitors()
+        tool = "xrandr"
+
+    if not monitors:
+        print("Error: No monitors detected.")
+        sys.exit(1)
+
+    enabled_monitors = [m for m in monitors if m['enabled']]
+    
+    if len(enabled_monitors) > 1:
+        # MULTI -> SINGLE
+        # Find primary, or use the first enabled one
+        primary = next((m for m in monitors if m['primary']), None)
+        if not primary:
+            primary = enabled_monitors[0]
+        
+        print(f"Detected {len(enabled_monitors)} enabled monitors.")
+        print(f"Toggling to single monitor: {primary['name']} (Primary)")
+        
+        for m in enabled_monitors:
+            if m['name'] != primary['name']:
+                print(f"  - Disabling {m['name']}")
+                if tool == "cosmic-randr":
+                    subprocess.run(["cosmic-randr", "disable", m['name']])
+                else:
+                    subprocess.run(["xrandr", "--output", m['name'], "--off"])
+    else:
+        # SINGLE -> MULTI
+        to_enable = [m for m in monitors if not m['enabled']]
+        
+        if not to_enable:
+            print("Already in multi-monitor mode or no other monitors connected.")
+            return
+
+        print(f"Toggling to multi-monitor mode. Enabling {len(to_enable)} additional monitors.")
+        for m in to_enable:
+            print(f"  + Enabling {m['name']}")
+            if tool == "cosmic-randr":
+                subprocess.run(["cosmic-randr", "enable", m['name']])
+            else:
+                subprocess.run(["xrandr", "--output", m['name'], "--auto"])
+
+if __name__ == "__main__":
+    main()
